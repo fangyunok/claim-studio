@@ -76,7 +76,15 @@ python -m growth_agent topic-eval --retrieval hybrid-rerank
 
 `hybrid-rerank` 需要下载嵌入和重排模型。审校时可通过 `GROWTH_RETRIEVAL` 切换策略。
 
-**模型能否完成审校流程？** 这项实验用[精标事实卡](data/audit_knowledge.json)与词面检索，按 `workflow_success` 计分，包含应当拒答的用例。两个模型都关闭了思考模式。
+### 区分命中和召回
+
+`python -m growth_agent retrieval-eval --retrieval lexical` 用精标事实 ID 评估检索。假设问题 A 的一张相关卡被找回，问题 B 的三张相关卡仅找到一张，那么 Hit@K 为 2/2，按卡片计算的 `recall_at_k` 为 2/4，按问题平均的 `macro_recall_at_k` 为 (1 + 1/3) / 2。无相关卡的请求单独计算误召回率。重复的卡片只得一次分，跨产品结果占用排名并计入泄漏。
+
+主题评测的 `per_case` 保留结果顺序和产品 ID。批量返回数量不匹配时会报错，避免丢失查询后误报高分。[查看计算代码](src/growth_agent/retrieval_evaluation.py) · [回归用例](tests/test_retrieval_evaluation.py)
+
+### 模型能否完成审校流程？
+
+这项实验用[精标事实卡](data/audit_knowledge.json)与词面检索，按 `workflow_success` 计分，包含应当拒答的用例。两个模型都关闭了思考模式。
 
 | 模型 | 开发集 | 留出集 | 留出集总耗时 |
 | --- | ---: | ---: | ---: |

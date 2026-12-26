@@ -18,6 +18,11 @@ from .retrieval import build_retriever
 DEFAULT_TOP_K = 5
 
 
+def _validate_cutoff(top_k: int) -> None:
+    if type(top_k) is not int or top_k < 1:
+        raise ValueError("top_k must be a positive integer")
+
+
 def _ratio(numerator: int, denominator: int) -> dict[str, int | float | None]:
     return {
         "numerator": numerator,
@@ -45,9 +50,14 @@ def evaluate_retrieval(
     top_k: int = DEFAULT_TOP_K,
 ) -> dict[str, Any]:
     """Rank every case's feature query and score it against its gold fact IDs."""
+    _validate_cutoff(top_k)
     requests = _load_requests(cases_path)
+    if not requests:
+        raise ValueError("Retrieval evaluation needs at least one request")
     gold = json.loads(Path(gold_path).read_text(encoding="utf-8"))
     labels = {case["id"]: case for case in gold["cases"]}
+    if len(labels) != len(gold["cases"]):
+        raise ValueError("Gold case IDs must be unique")
     if {item.id for item in requests} != set(labels):
         raise ValueError("Retrieval evaluation inputs must match the gold case IDs")
 
@@ -58,8 +68,8 @@ def evaluate_retrieval(
     gold_recalled = gold_total = 0
     reciprocal_sum = 0.0
     ranked_cases = 0
-    top1_hits = 0
-    leakage = 0
+    top1_hits = topk_hits = 0
+    macro_recall_sum = 0.0
     leaked_cases = 0
     expected_absent = 0
     absent_false_positive = 0
@@ -67,19 +77,26 @@ def evaluate_retrieval(
 
     for request in requests:
         label = labels[request.id]
-        expected = list(label["gold_fact_ids"])
+        expected = label.get("gold_fact_ids")
+        if (not isinstance(expected, list)
+                or not all(isinstance(key, str) and key.strip() for key in expected)
+                or len(set(expected)) != len(expected)):
+            raise ValueError(f"{request.id}: gold_fact_ids must be a list of unique fact IDs")
+        for key in expected:
+            fact = catalog.get(key)
+            if not fact or fact.get("product_id") != request.product_id:
+                raise ValueError(f"{request.id}: invalid gold fact {key!r} for this product")
         # The feature itself is the retrieval intent here: it is what the
         # application scopes a real audit to, so a retriever is judged on how
         # well it ranks within that scope.
         results = catalog.search(
             request.feature, top_k=top_k, product_id=request.product_id
-        )
+        )[:top_k]
         returned = [card["id"] for card in results]
         leaked = [
             card["id"] for card in results
             if card.get("product_id") != request.product_id
         ]
-        leakage += len(leaked)
         leaked_cases += int(bool(leaked))
 
         if not expected:
@@ -93,12 +110,19 @@ def evaluate_retrieval(
             })
             continue
 
-        hits = [fact_id for fact_id in returned if fact_id in expected]
+        # Keep duplicate and out-of-scope slots in the rank, but credit a fact once.
+        ranks: dict[str, int] = {}
+        for rank, card in enumerate(results, 1):
+            if card.get("product_id") == request.product_id and card["id"] in expected:
+                ranks.setdefault(card["id"], rank)
+        hits = list(ranks)
         gold_recalled += len(hits)
         gold_total += len(expected)
+        macro_recall_sum += len(hits) / len(expected)
         ranked_cases += 1
-        first_rank = (returned.index(hits[0]) + 1) if hits else None
+        first_rank = next(iter(ranks.values()), None)
         if first_rank is not None:
+            topk_hits += 1
             reciprocal_sum += 1.0 / first_rank
             top1_hits += int(first_rank == 1)
         per_case.append({
@@ -117,6 +141,8 @@ def evaluate_retrieval(
         "top_k": top_k,
         "cases": len(requests),
         "recall_at_k": _ratio(gold_recalled, gold_total),
+        "macro_recall_at_k": round(macro_recall_sum / ranked_cases, 6) if ranked_cases else None,
+        "hit_at_k": _ratio(topk_hits, ranked_cases),
         "mean_reciprocal_rank": (
             round(reciprocal_sum / ranked_cases, 6) if ranked_cases else None
         ),
@@ -136,12 +162,18 @@ def _load_queries(path: str | Path) -> list[dict[str, Any]]:
         if not line.strip():
             continue
         record = json.loads(line)
+        if not isinstance(record, dict):
+            raise ValueError("Each retrieval query must be an object")
         missing = required - set(record)
         if missing:
             raise ValueError(
                 f"Query {record.get('id')!r} is missing fields: {sorted(missing)}"
             )
+        if any(not isinstance(record[key], str) or not record[key].strip() for key in required):
+            raise ValueError("Query fields must be nonblank strings")
         records.append(record)
+    if not records:
+        raise ValueError("Retrieval evaluation needs at least one query")
     if len({item["id"] for item in records}) != len(records):
         raise ValueError("Retrieval query IDs must be unique")
     return records
@@ -160,14 +192,16 @@ def evaluate_feature_retrieval(
     Results are reported per locale because a Chinese query aimed at English
     evidence is precisely the case a lexical retriever cannot serve at all.
     """
+    _validate_cutoff(top_k)
     queries = _load_queries(queries_path)
     loaded = KnowledgeBase.from_file(knowledge_path)
     facts = loaded.all()
     catalog = KnowledgeBase(facts, retriever=build_retriever(facts, strategy))
 
     known_features = {fact["feature"] for fact in facts}
+    known_pairs = {(fact.get("product_id"), fact["feature"]) for fact in facts}
     unknown = sorted(
-        {item["expected_feature"] for item in queries} - known_features
+        {(item["product_id"], item["expected_feature"]) for item in queries} - known_pairs
     )
     if unknown:
         raise ValueError(
@@ -184,10 +218,14 @@ def evaluate_feature_retrieval(
         [(item["query"], item["product_id"]) for item in queries], top_k=top_k
     )
 
-    for item, results in zip(queries, all_results):
+    if len(all_results) != len(queries):
+        raise ValueError(f"Retrieval batch returned {len(all_results)} rows for {len(queries)} queries")
+    for item, results in zip(queries, all_results, strict=True):
+        results = results[:top_k]
         features = [card["feature"] for card in results]
         expected = item["expected_feature"]
-        rank = features.index(expected) + 1 if expected in features else None
+        rank = next((i for i, card in enumerate(results, 1)
+                     if card["feature"] == expected and card.get("product_id") == item["product_id"]), None)
         leaked = any(
             card.get("product_id") != item["product_id"] for card in results
         )
@@ -206,7 +244,9 @@ def evaluate_feature_retrieval(
         per_case.append({
             "id": item["id"], "locale": item["locale"], "query": item["query"],
             "expected_feature": expected, "rank": rank,
-            "top_features": features[:3], "leaked": leaked,
+            "product_id": item["product_id"], "top_features": features[:3], "leaked": leaked,
+            "ranking": [{"feature": card["feature"], "product_id": card.get("product_id")}
+                        for card in results],
         })
 
     def summarise(bucket: dict[str, float]) -> dict[str, Any]:
